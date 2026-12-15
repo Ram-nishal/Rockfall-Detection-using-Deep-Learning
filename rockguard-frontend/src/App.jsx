@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import {
   LineChart,
   Line,
@@ -12,12 +12,42 @@ import "./App.css";
 import { CircularProgressbar, buildStyles } from "react-circular-progressbar";
 import "react-circular-progressbar/dist/styles.css";
 
+const API_BASE = "http://127.0.0.1:8000";
+
+const calculateDistanceKm = (lat1, lon1, lat2, lon2) => {
+  const R = 6371;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.sin(dLon / 2) *
+      Math.sin(dLon / 2);
+
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return R * c;
+};
+
+const getTemporalTrend = (records) => {
+  if (records.length < 2) return "Stable";
+  const prev = Number(records[records.length - 2].risk);
+  const curr = Number(records[records.length - 1].risk);
+  const delta = curr - prev;
+  if (delta > 3) return "Increasing";
+  if (delta < -3) return "Decreasing";
+  return "Stable";
+};
+
 function App() {
   const [riskLevel, setRiskLevel] = useState("Safe");
   const [probability, setProbability] = useState(null);
   const [imagePreview, setImagePreview] = useState(null);
-  const [rainfall] = useState("Moderate");
   const [history, setHistory] = useState([]);
+  const [selectedRecordId, setSelectedRecordId] = useState(null);
+  const [overlayOpacity, setOverlayOpacity] = useState(0.45);
+  const [imageErrors, setImageErrors] = useState({});
   const [loading, setLoading] = useState(false);
   const [crackStatus, setCrackStatus] = useState("No Image");
   const [systemMode] = useState("Offline Mode");
@@ -34,18 +64,13 @@ function App() {
     final: 0,
   });
   const [alerts, setAlerts] = useState([]);
-  const [systemHealth] = useState({
-    model: "Loaded",
-    camera: "Connected",
-    lastUpdate: "2 min ago",
-  });
 
   // 🔥 CALL BACKEND
   const sendToBackend = async (file) => {
     const formData = new FormData();
     formData.append("file", file);
 
-    const res = await fetch("http://127.0.0.1:8000/predict", {
+    const res = await fetch(`${API_BASE}/predict`, {
       method: "POST",
       body: formData,
     });
@@ -55,12 +80,7 @@ function App() {
     return await res.json();
   };
 
-  useEffect(() => {
-    fetchWeather();
-    fetchEarthquake();
-  }, []);
-
-  const fetchWeather = async (lat = 11.0168, lon = 76.9558) => {
+  const fetchWeather = useCallback(async (lat = 11.0168, lon = 76.9558) => {
     try {
       setWeatherLoading(true);
 
@@ -87,9 +107,9 @@ function App() {
     } finally {
       setWeatherLoading(false);
     }
-  };
+  }, []);
 
-  const fetchEarthquake = async (lat = 11.0168, lon = 76.9558) => {
+  const fetchEarthquake = useCallback(async (lat = 11.0168, lon = 76.9558) => {
     try {
       setQuakeLoading(true);
 
@@ -141,15 +161,22 @@ function App() {
     } finally {
       setQuakeLoading(false);
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    fetchWeather();
+    fetchEarthquake();
+  }, [fetchWeather, fetchEarthquake]);
 
   const handleImageUpload = async (event) => {
     const files = Array.from(event.target.files);
     if (!files.length) return;
     const latestFile = files[files.length - 1];
-    setImagePreview(URL.createObjectURL(latestFile));
+    const previewUrl = URL.createObjectURL(latestFile);
+    setImagePreview(previewUrl);
     setLoading(true);
     setCrackStatus("Analyzing...");
+    setImageErrors({});
 
     setTimeout(async () => {
       try {
@@ -171,27 +198,18 @@ function App() {
 
         setProbability(conf);
 
+        let nextCrackStatus = "Stable Surface";
         if (label === "High Risk") {
           setRiskLevel("High Danger");
-          setCrackStatus("Crack Detected");
+          nextCrackStatus = "Crack Detected";
         } else if (label === "Warning") {
           setRiskLevel("Warning");
-          setCrackStatus("Minor Instability");
+          nextCrackStatus = "Minor Instability";
         } else {
           setRiskLevel("Safe");
-          setCrackStatus("Stable Surface");
+          nextCrackStatus = "Stable Surface";
         }
-
-        setHistory((prev) => {
-          const updated = [
-            ...prev,
-            {
-              time: `T${prev.length + 1}`,
-              risk: mlRisk.toFixed(2),
-            },
-          ];
-          return updated.slice(-5);
-        });
+        setCrackStatus(nextCrackStatus);
 
         const weatherImpact = weather?.rainfall
           ? Math.min(weather.rainfall * 10, 30)
@@ -205,12 +223,50 @@ function App() {
           100
         );
 
-        setFusion({
+        const nextFusion = {
           ml: mlRisk.toFixed(1),
           weather: weatherImpact.toFixed(1),
           seismic: seismicImpact.toFixed(1),
           final: finalScore.toFixed(1),
+        };
+        setFusion(nextFusion);
+
+        const gradcamData = result.gradcam
+          ? {
+              available: Boolean(result.gradcam.available),
+              recordId: result.gradcam.record_id,
+              targetLayer: result.gradcam.target_layer,
+              heatmapUrl: result.gradcam.heatmap_url
+                ? `${API_BASE}${result.gradcam.heatmap_url}`
+                : null,
+              overlayUrl: result.gradcam.overlay_url
+                ? `${API_BASE}${result.gradcam.overlay_url}`
+                : null,
+              error: result.gradcam.error || null,
+            }
+          : { available: false, error: "Grad-CAM not returned by backend." };
+
+        const recordId = gradcamData.recordId || `rec-${Date.now()}`;
+
+        setHistory((prev) => {
+          const updated = [
+            ...prev,
+            {
+              id: recordId,
+              time: `T${prev.length + 1}`,
+              timestamp: new Date().toLocaleTimeString(),
+              risk: mlRisk.toFixed(2),
+              label,
+              confidence: conf,
+              crackStatus: nextCrackStatus,
+              fusion: nextFusion,
+              originalImage: previewUrl,
+              gradcam: gradcamData,
+            },
+          ];
+          return updated.slice(-5);
         });
+        setSelectedRecordId(recordId);
       } catch (err) {
         console.error(err);
         setCrackStatus("Prediction failed");
@@ -220,15 +276,9 @@ function App() {
     }, 1200);
   };
 
-  const getRiskColor = () => {
-    if (riskLevel === "High Danger") return "#ff4c4c";
-    if (riskLevel === "Warning") return "#ffc107";
-    return "#218338";
-  };
-
   // ⭐ UPDATED: if ANY single factor > 80, force EVACUATE
   // Also lowered combined thresholds for better sensitivity
-  const getFusionRiskLevel = () => {
+  const getFusionRiskLevel = useCallback(() => {
     const final = Number(fusion.final);
     const ml = Number(fusion.ml);
     const weatherScore = Number(fusion.weather);
@@ -243,11 +293,11 @@ function App() {
     if (final >= 55) return "EVACUATE";
     if (final >= 30) return "WARNING";
     return "SAFE";
-  };
+  }, [fusion.final, fusion.ml, fusion.weather, fusion.seismic]);
 
   useEffect(() => {
     setFinalRisk(getFusionRiskLevel());
-  }, [fusion.final, fusion.ml, fusion.weather, fusion.seismic]);
+  }, [getFusionRiskLevel]);
 
   useEffect(() => {
     if (finalRisk === "EVACUATE") {
@@ -264,7 +314,8 @@ function App() {
       });
 
       setShowAlertPopup(true);
-      setTimeout(() => setShowAlertPopup(false), 4000);
+      const timer = setTimeout(() => setShowAlertPopup(false), 4000);
+      return () => clearTimeout(timer);
     }
   }, [finalRisk]);
 
@@ -292,20 +343,15 @@ function App() {
     };
   };
 
-  const calculateDistanceKm = (lat1, lon1, lat2, lon2) => {
-    const R = 6371;
-    const dLat = ((lat2 - lat1) * Math.PI) / 180;
-    const dLon = ((lon2 - lon1) * Math.PI) / 180;
+  const activeRecord =
+    history.find((rec) => rec.id === selectedRecordId) ||
+    history[history.length - 1] ||
+    null;
 
-    const a =
-      Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-      Math.cos((lat1 * Math.PI) / 180) *
-        Math.cos((lat2 * Math.PI) / 180) *
-        Math.sin(dLon / 2) *
-        Math.sin(dLon / 2);
+  const temporalTrend = getTemporalTrend(history);
 
-    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-    return R * c;
+  const handleImageLoadError = (key) => {
+    setImageErrors((prev) => ({ ...prev, [key]: true }));
   };
 
   return (
@@ -487,43 +533,209 @@ function App() {
       </div>
 
       {imagePreview && (
-        <div className="preview">
+        <div className="preview container" style={{ textAlign: "center" }}>
           <h3>Last Analyzed Image</h3>
           <img src={imagePreview} alt="preview" />
-          <p className="crack-status">Status: {crackStatus}</p>
+          <p className="crack-status">
+            Status: {crackStatus}
+            {probability !== null &&
+              ` (${(probability * 100).toFixed(1)}% confidence)`}
+          </p>
         </div>
       )}
 
+      {/* Grad-CAM Risk Visualization */}
+      {activeRecord?.originalImage && (
+        <section className="gradcam-section container">
+          <div className="gradcam-header">
+            <div>
+              <h2>Grad-CAM Risk Visualization</h2>
+              <p className="gradcam-description">
+                Grad-CAM highlights the image regions that contributed to the
+                MobileNetV2 classification, providing a visual explanation of
+                the predicted risk category.
+              </p>
+            </div>
+            <div className="gradcam-meta">
+              <span className="gradcam-badge">
+                {activeRecord.time} • {activeRecord.label} (
+                {(activeRecord.confidence * 100).toFixed(1)}%)
+              </span>
+              {activeRecord.gradcam?.targetLayer && (
+                <span className="gradcam-layer">
+                  Layer: {activeRecord.gradcam.targetLayer}
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="gradcam-grid">
+            {/* Panel A: Original Slope Image */}
+            <div className="gradcam-panel">
+              <h3>A. Original Slope Image</h3>
+              <div className="gradcam-img-wrap">
+                {!imageErrors[`orig-${activeRecord.id}`] ? (
+                  <img
+                    src={activeRecord.originalImage}
+                    alt="Original slope"
+                    onError={() =>
+                      handleImageLoadError(`orig-${activeRecord.id}`)
+                    }
+                  />
+                ) : (
+                  <div className="gradcam-fallback">
+                    Original image unavailable
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Panel B: Grad-CAM Heatmap */}
+            <div className="gradcam-panel">
+              <h3>B. Grad-CAM Heatmap</h3>
+              <div className="gradcam-img-wrap">
+                {activeRecord.gradcam?.available &&
+                activeRecord.gradcam?.heatmapUrl &&
+                !imageErrors[`heat-${activeRecord.id}`] ? (
+                  <img
+                    src={activeRecord.gradcam.heatmapUrl}
+                    alt="Grad-CAM heatmap"
+                    onError={() =>
+                      handleImageLoadError(`heat-${activeRecord.id}`)
+                    }
+                  />
+                ) : (
+                  <div className="gradcam-fallback">
+                    {activeRecord.gradcam?.error ||
+                      "Grad-CAM heatmap unavailable"}
+                  </div>
+                )}
+              </div>
+              <div className="gradcam-legend">
+                <span>Low</span>
+                <div className="gradcam-colorbar" />
+                <span>High</span>
+              </div>
+            </div>
+
+            {/* Panel C: Grad-CAM Overlay */}
+            <div className="gradcam-panel">
+              <h3>C. Grad-CAM Overlay</h3>
+              <div className="gradcam-img-wrap gradcam-overlay-wrap">
+                {activeRecord.gradcam?.available &&
+                activeRecord.gradcam?.overlayUrl &&
+                !imageErrors[`over-${activeRecord.id}`] ? (
+                  Math.abs(overlayOpacity - 0.45) < 0.01 ? (
+                    <img
+                      src={activeRecord.gradcam.overlayUrl}
+                      alt="Grad-CAM overlay"
+                      onError={() =>
+                        handleImageLoadError(`over-${activeRecord.id}`)
+                      }
+                    />
+                  ) : (
+                    <>
+                      <img
+                        src={activeRecord.originalImage}
+                        alt="Original slope base"
+                        className="gradcam-base-img"
+                      />
+                      <img
+                        src={activeRecord.gradcam.heatmapUrl}
+                        alt="Grad-CAM heatmap overlay"
+                        className="gradcam-heat-layer"
+                        style={{ opacity: overlayOpacity }}
+                      />
+                    </>
+                  )
+                ) : (
+                  <div className="gradcam-fallback">
+                    {activeRecord.gradcam?.error ||
+                      "Grad-CAM overlay unavailable"}
+                  </div>
+                )}
+              </div>
+              <label className="gradcam-slider-label">
+                <span>Overlay Opacity: {Math.round(overlayOpacity * 100)}%</span>
+                <input
+                  type="range"
+                  min="0"
+                  max="1"
+                  step="0.05"
+                  value={overlayOpacity}
+                  onChange={(e) => setOverlayOpacity(Number(e.target.value))}
+                />
+              </label>
+            </div>
+          </div>
+        </section>
+      )}
+
       <div className="chart-section container">
-        <h2>Risk Trend</h2>
+        <div className="trend-header">
+          <h2>Risk Trend</h2>
+          {history.length > 0 && (
+            <span
+              className={`trend-badge trend-${temporalTrend.toLowerCase()}`}
+            >
+              Trend: {temporalTrend}
+            </span>
+          )}
+        </div>
         {history.length === 0 ? (
           <p style={{ color: "#aaa" }}>
             No data yet. Upload images to see trend.
           </p>
         ) : (
-          <div
-            style={{
-              width: "100%",
-              height: 300,
-              display: "flex",
-              justifyContent: "center",
-            }}
-          >
-            <ResponsiveContainer>
-              <LineChart data={history}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#444" />
-                <XAxis dataKey="time" stroke="#ccc" />
-                <YAxis stroke="#ccc" />
-                <Tooltip />
-                <Line
-                  type="natural"
-                  dataKey="risk"
-                  stroke="#ff4c4c"
-                  strokeWidth={3}
-                />
-              </LineChart>
-            </ResponsiveContainer>
-          </div>
+          <>
+            <div
+              style={{
+                width: "100%",
+                height: 300,
+                display: "flex",
+                justifyContent: "center",
+              }}
+            >
+              <ResponsiveContainer>
+                <LineChart data={history}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#444" />
+                  <XAxis dataKey="time" stroke="#ccc" />
+                  <YAxis stroke="#ccc" />
+                  <Tooltip />
+                  <Line
+                    type="natural"
+                    dataKey="risk"
+                    stroke="#ff4c4c"
+                    strokeWidth={3}
+                  />
+                </LineChart>
+              </ResponsiveContainer>
+            </div>
+
+            <div className="history-records">
+              <p className="history-records-label">
+                Historical Analysis Records (select to inspect Grad-CAM):
+              </p>
+              <div className="history-pills">
+                {history.map((rec) => (
+                  <button
+                    key={rec.id}
+                    type="button"
+                    className={`history-pill ${
+                      activeRecord?.id === rec.id ? "active" : ""
+                    }`}
+                    onClick={() => {
+                      setSelectedRecordId(rec.id);
+                      setImageErrors({});
+                    }}
+                  >
+                    <strong>{rec.time}</strong> • {rec.label} ({rec.risk}%) •{" "}
+                    {rec.timestamp}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </>
         )}
       </div>
 
